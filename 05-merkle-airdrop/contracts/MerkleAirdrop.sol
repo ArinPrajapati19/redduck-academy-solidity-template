@@ -3,14 +3,6 @@ pragma solidity 0.8.28;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
-// Merkle airdrop with two independent claim paths: a Merkle proof (your address
-// is on the list committed to by `merkleRoot`) or a signature from the trusted
-// `signer`. The two paths share `hasClaimed`. See TASK.md for the full spec.
-//
-// Implement the Merkle verification and the signature recovery by hand — you may
-// not import MerkleProof, ECDSA, EIP712, or any equivalent library. The
-// conventions you choose here must match what tests/merkle.ts and
-// tests/signatures.ts produce off-chain.
 contract MerkleAirdrop {
     IERC20 public immutable token;
     bytes32 public immutable merkleRoot;
@@ -31,16 +23,44 @@ contract MerkleAirdrop {
     }
 
     function claim(uint256 amount, bytes32[] calldata proof) external {
-        // TODO
+        if (hasClaimed[msg.sender]) revert AlreadyClaimed();
+
+        bytes32 leaf = keccak256(abi.encodePacked(msg.sender, amount));
+        if (!_verify(proof, leaf)) revert InvalidProof();
+
+        hasClaimed[msg.sender] = true;
+        token.transfer(msg.sender, amount);
+
+        emit Claimed(msg.sender, amount);
     }
 
     function claimWithSignature(uint256 amount, uint8 v, bytes32 r, bytes32 s) external {
-        // TODO
+        if (hasClaimed[msg.sender]) revert AlreadyClaimed();
+
+        bytes32 messageHash = keccak256(abi.encodePacked(msg.sender, amount, address(this)));
+        bytes32 ethSignedHash = keccak256(
+            abi.encodePacked("\x19Ethereum Signed Message:\n32", messageHash)
+        );
+
+        address recovered = ecrecover(ethSignedHash, v, r, s);
+        if (recovered == address(0) || recovered != signer) revert InvalidSignature();
+
+        hasClaimed[msg.sender] = true;
+        token.transfer(msg.sender, amount);
+
+        emit Claimed(msg.sender, amount);
     }
 
-    // Verify that `proof` connects `leaf` to `merkleRoot`. The leaf format and the
-    // node-combination rule used here must match tests/merkle.ts.
     function _verify(bytes32[] calldata proof, bytes32 leaf) internal view returns (bool) {
-        // TODO
+        bytes32 computedHash = leaf;
+        for (uint256 i = 0; i < proof.length; i++) {
+            bytes32 proofElement = proof[i];
+            if (computedHash <= proofElement) {
+                computedHash = keccak256(abi.encodePacked(computedHash, proofElement));
+            } else {
+                computedHash = keccak256(abi.encodePacked(proofElement, computedHash));
+            }
+        }
+        return computedHash == merkleRoot;
     }
 }

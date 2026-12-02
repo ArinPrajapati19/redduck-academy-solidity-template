@@ -7,11 +7,6 @@ import { signAirdropClaim } from "./signatures.ts";
 
 const { viem } = await network.connect();
 
-// Two starter happy-path tests: one claim via the Merkle proof, one via an admin
-// signature. Both fail until the contract and the matching off-chain code
-// (merkle.ts, signatures.ts) are implemented. Add tests for the failure modes
-// described in TASK.md (bad proofs, wrong signer/amount/recipient, replay across
-// both paths via the shared hasClaimed).
 describe("MerkleAirdrop", function () {
   async function deployFixture() {
     const [deployer, alice, bob, carol, signer, dave, eve] = await viem.getWalletClients();
@@ -60,7 +55,7 @@ describe("MerkleAirdrop", function () {
     const daveAddr = getAddress(dave.account.address);
     const amount = parseEther("50");
 
-    const { v, r, s } = await signAirdropClaim(signer, daveAddr, amount);
+    const { v, r, s } = await signAirdropClaim(signer, daveAddr, amount, airdrop.address);
 
     await airdrop.write.claimWithSignature([amount, v, r, s], { account: dave.account });
 
@@ -68,5 +63,91 @@ describe("MerkleAirdrop", function () {
     assert.equal((await airdrop.read.hasClaimed([daveAddr])) as boolean, true);
   });
 
-  // TODO: add the failure-mode tests from TASK.md.
+  it("rejects invalid Merkle proofs and wrong amounts", async function () {
+    const { entries, tree, airdrop, alice, dave } = await deployFixture();
+
+    const proof = tree.getProof(0);
+
+    // Wrong amount
+    await viem.assertions.revertWithCustomError(
+      airdrop.write.claim([entries[0].amount + 1n, proof], { account: alice.account }),
+      airdrop,
+      "InvalidProof",
+    );
+
+    // Proof belongs to alice, not dave
+    await viem.assertions.revertWithCustomError(
+      airdrop.write.claim([entries[0].amount, proof], { account: dave.account }),
+      airdrop,
+      "InvalidProof",
+    );
+  });
+
+  it("rejects signature from wrong signer, wrong recipient, or wrong contract", async function () {
+    const { tree, token, airdrop, alice, signer, dave } = await deployFixture();
+
+    const daveAddr = getAddress(dave.account.address);
+    const amount = parseEther("50");
+
+    // Wrong signer
+    const badSig = await signAirdropClaim(alice, daveAddr, amount, airdrop.address);
+    await viem.assertions.revertWithCustomError(
+      airdrop.write.claimWithSignature([amount, badSig.v, badSig.r, badSig.s], {
+        account: dave.account,
+      }),
+      airdrop,
+      "InvalidSignature",
+    );
+
+    // Wrong recipient (signed for dave, submitted by alice)
+    const daveSig = await signAirdropClaim(signer, daveAddr, amount, airdrop.address);
+    await viem.assertions.revertWithCustomError(
+      airdrop.write.claimWithSignature([amount, daveSig.v, daveSig.r, daveSig.s], {
+        account: alice.account,
+      }),
+      airdrop,
+      "InvalidSignature",
+    );
+
+    // Cross-contract replay: signature for `airdrop` fails on `airdrop2`
+    const airdrop2 = await viem.deployContract("MerkleAirdrop", [
+      token.address,
+      tree.root,
+      signer.account.address,
+    ]);
+    await viem.assertions.revertWithCustomError(
+      airdrop2.write.claimWithSignature([amount, daveSig.v, daveSig.r, daveSig.s], {
+        account: dave.account,
+      }),
+      airdrop2,
+      "InvalidSignature",
+    );
+  });
+
+  it("enforces shared hasClaimed across both claim paths", async function () {
+    const { entries, tree, airdrop, alice, signer } = await deployFixture();
+
+    const aliceAddr = getAddress(alice.account.address);
+    const proof = tree.getProof(0);
+
+    // Claim via Merkle first
+    await airdrop.write.claim([entries[0].amount, proof], { account: alice.account });
+
+    // Cannot claim again via Merkle
+    await viem.assertions.revertWithCustomError(
+      airdrop.write.claim([entries[0].amount, proof], { account: alice.account }),
+      airdrop,
+      "AlreadyClaimed",
+    );
+
+    // Cannot claim again via Signature
+    const sig = await signAirdropClaim(signer, aliceAddr, parseEther("10"), airdrop.address);
+    await viem.assertions.revertWithCustomError(
+      airdrop.write.claimWithSignature([parseEther("10"), sig.v, sig.r, sig.s], {
+        account: alice.account,
+      }),
+      airdrop,
+      "AlreadyClaimed",
+    );
+  });
 });
